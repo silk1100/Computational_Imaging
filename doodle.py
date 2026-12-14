@@ -1,89 +1,66 @@
+"""
+Multivariate Gaussian for any number of variables, plotted as a 3D surface for 2 variables.
+
+    p(x) = exp(-0.5 (x - mu)^T Sigma^-1 (x - mu)) / sqrt((2 pi)^n det Sigma)
+"""
 import numpy as np
-from mpl_toolkits.mplot3d import Axes3D
-import scipy.stats as stats
 import matplotlib.pyplot as plt
 from matplotlib import style
 
 
-def createGrid(xrange=(0,0), yrange=(0,0), res=(0,0)):
-   xmin = xrange[0]
-   xmax = xrange[1]
-   ymin = yrange[0]
-   ymax = yrange[1]
-   xres = res[0]
-   yres = res[1]
-   xs = np.arange(xmin, xmax + xres, xres)
-   ys = np.arange(ymin, ymax + yres, yres)
-
-   X, Y = np.meshgrid(xs, ys)
-
-   return X, Y
+def createGrid(xrange=(-5, 5), yrange=(-5, 5), res=(0.1, 0.1)):
+    xs = np.arange(xrange[0], xrange[1] + res[0], res[0])
+    ys = np.arange(yrange[0], yrange[1] + res[1], res[1])
+    return np.meshgrid(xs, ys)
 
 
 def stack2Dto3D(X, Y):
-   z = np.empty(X.shape+(2,))
-   z[:,:,0] = X
-   z[:,:,1] = Y
-
-   return z
+    """Stack two (H, W) grids into one (H, W, 2) array of points."""
+    return np.stack([X, Y], axis=-1)
 
 
-def multiVariateGauss(meus, stds, dependent=False, stackedPos=np.array([])):
-   n_vars = len(meus)
-   assert(len(meus)==len(stds))
-   assert(len(meus)==stackedPos.shape[2])
+def multiVariateGauss(meus, stds, rho=0.0, stackedPos=None):
+    """
+    :param meus: list of n means
+    :param stds: list of n standard deviations
+    :param rho: correlation coefficient used for every pair of variables
+                (the covariance must stay positive definite, e.g. -1/(n-1) < rho < 1)
+    :param stackedPos: numpy.array (..., n) - points at which to evaluate the density
+    :return e: numpy.array (...) - density at every point
+    """
+    n_vars = len(meus)
+    assert len(stds) == n_vars
+    assert stackedPos.shape[-1] == n_vars
 
-   shifted_grid = np.empty_like(stackedPos)
-   for ind, m in enumerate(meus):
-      shifted_grid[:,:,ind] = stackedPos[:,:,ind]-m
+    stds = np.asarray(stds, dtype=np.float64)
+    corr = np.full((n_vars, n_vars), rho)
+    np.fill_diagonal(corr, 1.0)
+    cov = corr * np.outer(stds, stds)       # Sigma_ij = rho_ij * s_i * s_j
+    if np.any(np.linalg.eigvalsh(cov) <= 0):
+        raise ValueError("Covariance is not positive definite for this rho")
 
-   cov = np.empty((len(meus), len(meus)))
-   if dependent:
-      k=1
-   else:
-      k=0
-   for r in range(cov.shape[0]):
-      cov[r,r] = stds[r]**2
-
-   for r in range(cov.shape[0]):
-      for c in range(cov.shape[1]):
-            if r!=c:
-               cov[r,c] = stds[r]*stds[c]*k
-
-   covinv = np.linalg.inv(cov)
-   covdet = np.linalg.det(cov)
-
-   const = (1.0)/(np.sqrt(2*np.pi*covdet))
-   e = np.empty_like(stackedPos[:,:,0])
-   for x in range(stackedPos.shape[0]):
-      for y in range(stackedPos.shape[1]):
-         vec = stackedPos[x,y,:]
-         e[x, y] = const*np.exp(-0.5*np.matmul(np.matmul(vec.T, covinv), vec))
-
-   return e
+    d = stackedPos - np.asarray(meus)
+    mahal = np.einsum('...i,ij,...j->...', d, np.linalg.inv(cov), d)
+    const = 1.0 / np.sqrt((2 * np.pi) ** n_vars * np.linalg.det(cov))
+    return const * np.exp(-0.5 * mahal)
 
 
 def plot3D(X, Y, values):
-   fig = plt.figure()
-   ax = plt.gca(projection='3d')
-   ax.plot_surface(X, Y, values, cmap='jet')
-   ax.set_xlabel('X-axis')
-   ax.set_ylabel('Y-axis')
-   ax.set_zlabel('Z-axis')
-
-   plt.show()
+    fig = plt.figure()
+    ax = fig.add_subplot(projection='3d')
+    ax.plot_surface(X, Y, values, cmap='jet')
+    ax.set_xlabel('X-axis')
+    ax.set_ylabel('Y-axis')
+    ax.set_zlabel('Density')
+    plt.show()
 
 
 def main():
-   print(style.available)
-   style.use('Solarize_Light2')
-   # return 0
-   X, Y = createGrid((-5,5),(-5,5),(0.01, 0.01))
-   z = stack2Dto3D(X, Y)
-
-   e = multiVariateGauss([0,0],[1, 3], False, z)
-
-   plot3D(X, Y, e)
+    style.use('Solarize_Light2')
+    X, Y = createGrid((-5, 5), (-5, 5), (0.05, 0.05))
+    z = stack2Dto3D(X, Y)
+    e = multiVariateGauss([0, 0], [1, 3], 0.0, z)
+    plot3D(X, Y, e)
 
 
 if __name__ == '__main__':

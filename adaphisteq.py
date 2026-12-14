@@ -1,3 +1,17 @@
+"""
+Region-based (adaptive) histogram equalization.
+
+1. Region growing: starting from seed pixels, a region absorbs 8-connected neighbours
+   whose gray level is within `thresh` of the seed's gray level.
+2. Histogram equalization is then applied separately inside each region, using only
+   that region's histogram. Contrast is stretched locally, so a dark region is not
+   flattened by the statistics of a bright one.
+
+Histogram equalization maps gray level k to 255 * CDF(k), which makes the output
+histogram as close to uniform as a discrete mapping allows.
+"""
+from collections import deque
+
 import cv2
 import numpy as np
 import matplotlib.pyplot as plt
@@ -5,237 +19,150 @@ import matplotlib.pyplot as plt
 
 def calculatePDF(img):
     """
-    Calculate normalized histogram of an image
-    :param img: numpy.array - image
-    :return h: numpy.array - 1D histogram in case of gray image, 3D histogram in case of color img
+    Calculate the normalized histogram (probability of each gray level) of an 8-bit image.
+    :param img: numpy.array - uint8 image, gray (H, W) or color (H, W, 3)
+    :return h: numpy.array - shape (256,) for a gray image, (256, 3) for a color image
     """
-    if len(img.shape) == 3:
-        c1img = img[:,:,0]
-        c2img = img[:,:,1]
-        c3img = img[:,:,2]
-        # c1MaxVal = np.max(c1img);c2MaxVal = np.max(c2img);c3MaxVal = np.max(c3img)
-        # c1MinVal = np.min(c1img);c2MinVal = np.min(c2img);c3MinVal = np.min(c3img)
-        # overAllMax = np.max([c1MaxVal, c2MaxVal, c3MaxVal])
-        # overAllMin = np.min([c1MinVal, c2MinVal, c3MinVal])
+    if img.ndim == 3:
+        h = np.stack([np.bincount(img[:, :, ch].ravel(), minlength=256)
+                      for ch in range(img.shape[2])], axis=1).astype(np.float64)
+        return h / h.sum(axis=0, keepdims=True)
 
-        overAllMax = 255
-        overAllMin = 0
-
-        h = np.zeros((overAllMax-overAllMin+1,3))
-        for i in range(overAllMin, overAllMax+1):
-            h[i, 0] = len(np.where(c1img==i)[0])
-            h[i, 1] = len(np.where(c2img == i)[0])
-            h[i, 2] = len(np.where(c3img == i)[0])
-
-        h[:, 0] = h[:, 0]/np.sum(h[:,0])
-        h[:, 1] = h[:, 1] / np.sum(h[:, 1])
-        h[:, 2] = h[:, 2] / np.sum(h[:, 2])
-    else:
-        # Supposed to be 256, however I am handling if the image has more gray levels
-        # It is worth noting that histogram bars are separated with only one gray level
-        # maxVal = np.max(img)
-        # minVal = np.min(img)
-        maxVal = 255
-        minVal = 0
-        h = np.zeros(maxVal-minVal+1)
-        for i in range(minVal, maxVal+1):
-            places = np.where(img == i)
-            h[i] = len(places[0])
-        h = h/np.sum(h)
-
-    return h
+    h = np.bincount(img.ravel(), minlength=256).astype(np.float64)
+    return h / h.sum()
 
 
 def calculateCDF(pdf):
     """
-    Calculate the cumulative distribution function using a 1D or 3D probability density function
+    Cumulative distribution function of a 1D (256,) or per-channel (256, C) pdf.
     :param pdf: numpy.array - probability density function
-    :return c: numpy.array - probability cumulative function with the same dimension as pdf
+    :return cdf: numpy.array - same shape as pdf
     """
-    cdf = np.zeros_like(pdf)
-    dims = len(pdf.shape)
-    if dims == 1:
-        for i in range(len(pdf)):
-            cdf[i] = np.sum(pdf[:i+1])
-    elif dims == 2:
-        for j in range(pdf.shape[1]):
-            p = pdf[:, j]
-            for i in range(len(p)):
-                cdf[i, j] = np.sum(p[:i+1])
-
-    else:
+    if pdf.ndim not in (1, 2):
         raise ValueError("PDF is passed with unrecognized dimensions")
+    return np.cumsum(pdf, axis=0)
 
-    return cdf
 
-
-def isRCIncluded(listofregions, rctuple):
+def regionGrowing(img, seeds=None, thresh=10, regionMaxSize=-1, regionMinSize=-1):
     """
-    Check if a point (r,c) belongs to any regions in the list of regions
-    :param listofregions: [[]] - list of lists. Represents lists of regions within the image
-                                - and each region list contains the points (tuples) that comprises
-                                - that region
-    :param rctuple: tuple - containing the row, and column of a point in the image
-    :return : bool - to
+    Grow one region per seed using breadth-first search over 8-connected neighbours.
+
+    :param img: numpy.array - gray image
+    :param seeds: list of (row, col) tuples - starting points
+    :param thresh: float - a neighbour joins the region if |I(neighbour) - I(seed)| < thresh
+    :param regionMaxSize: int - stop growing a region at this many pixels (<= 0 means no limit)
+    :param regionMinSize: int - regions smaller than this are discarded
+    :return list_of_regions, seg_img: list of regions (each a list of (r, c)),
+                                      and an image where each region has its own gray level
     """
-    # If we don't have any regions included then return False
-    if len(listofregions) <= 0:
-        return False
-
-    # For every region
-    for reg in listofregions:
-        # For every point within this region
-        for r, c in reg:
-            # If this is the same point, then return True we included it before
-            if (r ==rctuple[0]) and (c==rctuple[1]):
-                return True
-    # If we looped over all all points in all regions and we didn't find our rc point
-    # Then it has never been included before
-    return False
-
-
-def regionGrowing(img, seeds=[(0,0)], thresh = -1, regionMaxSize=-1, regionMinSize=-1):
-    """
-
-    :param img: numpy.array - Original image
-    :param seed: tuple - (rows, cols) of starting point
-    :param Threshold: numpy.uint8 - maximum difference in gray level allowed to include a pixel to region
-    :param regionMaxSize:
-    :param regionMinSize:
-    :return:
-    """
-
-    list_of_regions = list()
-    excluded_pixels = list()
+    if seeds is None:
+        seeds = [(0, 0)]
     rows, cols = img.shape
-    # for r in range(rows):
-    #     for c in range(cols):
+    if regionMaxSize <= 0:
+        regionMaxSize = rows * cols
+
+    # labels[r, c] = 0 means "not in any region yet". A lookup in this array is O(1),
+    # whereas searching through Python lists of points is O(number of points).
+    labels = np.zeros((rows, cols), dtype=np.int32)
+    offsets = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+    list_of_regions = []
+
     for seed in seeds:
         r, c = seed
-        if isRCIncluded(list_of_regions,(r, c)):
+        if labels[r, c] != 0:          # seed already swallowed by an earlier region
             continue
 
-        gray_rc = img[r, c]
-        region_rc = list()
-        s = list()
-        s.append((r,c))
-        while (len(s)>0) and (len(region_rc) < regionMaxSize):
-            cr, cc = s[0]
-            neighbors = [(cr-1, cc-1), (cr-1, cc), (cr-1, cc+1),
-                         (cr, cc-1), (cr, cc+1),
-                         (cr+1, cc-1), (cr+1, cc), (cr+1, cc+1)]
-            for neighbor in neighbors:
-                nr, nc = neighbor
-                if (neighbor in s) or (neighbor in region_rc) or \
-                    isRCIncluded(list_of_regions,(nr, nc)):
-                    continue
-                if (nr < 0) or (nr >= rows):
-                    continue
-                if (nc < 0) or (nc >= cols):
-                    continue
-                if abs(float(img[nr, nc]) - float(gray_rc)) < thresh:
-                    s.append(neighbor)
+        label = len(list_of_regions) + 1
+        seed_gray = float(img[r, c])
+        region = []
+        queue = deque([(r, c)])
+        labels[r, c] = label           # mark when queued, so a pixel is queued only once
 
-            region_rc.append(s[0])
-            s.pop(0)
+        while queue and len(region) < regionMaxSize:
+            cr, cc = queue.popleft()
+            region.append((cr, cc))
+            for dr, dc in offsets:
+                nr, nc = cr + dr, cc + dc
+                if not (0 <= nr < rows and 0 <= nc < cols):
+                    continue
+                if labels[nr, nc] != 0:
+                    continue
+                if abs(float(img[nr, nc]) - seed_gray) < thresh:
+                    labels[nr, nc] = label
+                    queue.append((nr, nc))
 
-        if len(region_rc) >= regionMinSize:
-            list_of_regions.append(region_rc)
+        # Pixels queued but never visited (size limit reached) are released
+        for qr, qc in queue:
+            labels[qr, qc] = 0
+
+        if len(region) >= regionMinSize:
+            list_of_regions.append(region)
         else:
-            excluded_pixels.extend(region_rc)
+            for pr, pc in region:
+                labels[pr, pc] = 0
 
     seg_img = np.zeros_like(img)
-    nRegions = len(list_of_regions)
-    gray_levels = np.linspace(50, 255, nRegions)
-
+    gray_levels = np.linspace(50, 255, max(len(list_of_regions), 1))
     for ind, region in enumerate(list_of_regions):
-        for r, c in region:
-            seg_img[r, c] = np.uint8(gray_levels[ind])
+        rr, cc = zip(*region)
+        seg_img[rr, cc] = np.uint8(gray_levels[ind])
 
     return list_of_regions, seg_img
 
 
-def imEqualize(img, listofRegions=[]):
+def imEqualize(img, listofRegions=None):
     """
-    Apply histogram equalization on img. Note if the image is a colored image then the
-    equalization is applied on each color separately
-    :param img: numpy.array -  image to be equalized
-    :return eqImg: numpy.array - histogram equalized image
+    Histogram equalization.
+    - Without regions: global equalization (per channel for a color image).
+    - With regions: each region is equalized using its own histogram only;
+      pixels outside every region keep their original value.
+
+    :param img: numpy.array - uint8 image to be equalized
+    :param listofRegions: list of regions, each a list of (r, c) points
+    :return eqImg: numpy.array - equalized image
     """
+    if not listofRegions:
+        cdf = calculateCDF(calculatePDF(img))
+        lut = np.round(cdf * 255).astype(np.uint8)    # look-up table: old level -> new level
+        if img.ndim == 2:
+            return lut[img]
+        eqImg = np.empty_like(img)
+        for ch in range(img.shape[2]):
+            eqImg[:, :, ch] = lut[:, ch][img[:, :, ch]]
+        return eqImg
+
     eqImg = np.copy(img)
-    if len(listofRegions) <= 0:
-        h = calculatePDF(img)
-        cdf = calculateCDF(h)
-        dims = len(cdf.shape)
-
-        if dims == 1:
-            for i in range(len(cdf)):
-                ng = cdf[i]
-                ris, cis = np.where(img == i)
-                nGrayValue = np.uint8(ng * 255)
-                for r, c in zip(ris, cis):
-                    eqImg[r, c] = nGrayValue
-        else:
-            for j in range(cdf.shape[1]):
-                c_j = cdf[:, j]
-                for i in range(len(c_j)):
-                    ng = c_j[i]
-                    ris, cis = np.where(img[:,:,j] == i)
-                    nGrayValue = np.uint8(ng * 255)
-                    for r, c in zip(ris, cis):
-                        eqImg[r, c, j] = nGrayValue
-
-    else:
-        for region in listofRegions:
-            himg = np.ones_like(img).astype(np.double)
-            himg *= -5
-            cnt = 0
-            for r, c in region:
-                himg[r, c] = img[r, c]
-                cnt += 1
-            h = np.zeros(256)
-            c = np.zeros(256)
-            for k in range(256):
-                h[k] = len(np.where(himg==k)[0])
-                c[k] = np.sum(h)
-
-            for ind, cv in enumerate(c):
-                eqImg[np.where(himg)==ind] = np.uint8(cv*255)
-
+    for region in listofRegions:
+        rr, cc = map(np.array, zip(*region))
+        values = img[rr, cc]
+        cdf = calculateCDF(calculatePDF(values))
+        eqImg[rr, cc] = np.round(cdf[values] * 255).astype(np.uint8)
     return eqImg
 
 
 def main():
     img = cv2.imread('homeless.PNG')
     grayimg = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    fig, axes = plt.subplots(1, 3, figsize=(12, 8))
-    axes[0].imshow(grayimg, cmap='gray')
-    axes[0].set_title('Original image')
-    # histo, bins = np.histogram(grayimg.reshape(-1, 1), bins=249, density=True)
-    # h = calculatePDF(grayimg)
-    # c = calculateCDF(h)
-    # plt.plot(h, c='r', marker='x')
-    # plt.plot(c)
-    # plt.show()
-    # plt.show()
-    # eqImg = imEqualize(img)
     rows, cols = grayimg.shape
+
     list_of_regions, seg_img = regionGrowing(grayimg,
-                                             seeds=[(173, 82),(104,124),(47, 94)],
+                                             seeds=[(173, 82), (104, 124), (47, 94)],
                                              thresh=30,
                                              regionMinSize=200,
-                                             regionMaxSize=int(2*float(rows) * float(cols)/3))
-                                             # regionMinSize=float(rows) * float(cols) / 10.0,
-                                             # regionMaxSize=2*float(rows) * float(cols)/3)
-
-    #
-    #
-    #
+                                             regionMaxSize=int(2 * rows * cols / 3))
     eqimg = imEqualize(grayimg, list_of_regions)
-    axes[1].imshow(eqimg, cmap='gray')
-    axes[1].set_title('Equalized image')
-    axes[2].imshow(seg_img, cmap='gray')
-    axes[2].set_title('Segmented image')
+    print(f'{len(list_of_regions)} regions kept, sizes: {[len(r) for r in list_of_regions]}')
+
+    fig, axes = plt.subplots(1, 3, figsize=(12, 5))
+    axes[0].imshow(grayimg, cmap='gray', vmin=0, vmax=255)
+    axes[0].set_title('Original image')
+    axes[1].imshow(seg_img, cmap='gray', vmin=0, vmax=255)
+    axes[1].set_title('Region growing segmentation')
+    axes[2].imshow(eqimg, cmap='gray', vmin=0, vmax=255)
+    axes[2].set_title('Region-wise equalized image')
+    for ax in axes:
+        ax.axis('off')
+    plt.tight_layout()
     plt.show()
 
 
